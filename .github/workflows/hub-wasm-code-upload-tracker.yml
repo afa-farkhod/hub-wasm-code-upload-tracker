@@ -1,0 +1,91 @@
+name: Cosmos Hub wasm code upload tracker
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print the messages in the log only; do not post to Telegram or update state"
+        type: boolean
+        default: false
+      start_from_code_id:
+        description: "Optional: report codes with id > this (ignores saved state). Leave empty for normal run"
+        type: string
+        default: ""
+
+# contents: write is needed to commit state/last_code_id back to the repo
+permissions:
+  contents: write
+
+concurrency:
+  group: code-upload-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      NOTIFIED_MARKER_FILE: /tmp/wasm-code-upload-tracker-notified
+      STATE_FILE: state/last_code_id
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests
+
+      - name: Check code uploads and post to Telegram
+        env:
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          START_FROM_CODE_ID: ${{ inputs.start_from_code_id }}
+          # Optional overrides: Settings -> Secrets and variables -> Actions -> Variables
+          COSMOS_REST_ENDPOINTS: ${{ vars.COSMOS_REST_ENDPOINTS }}
+          NOTIFY_ON_FAILOVER: ${{ vars.NOTIFY_ON_FAILOVER }}
+        run: python code_upload_tracker.py
+
+      # Runs even if the script failed half-way, so codes that were already
+      # posted are not posted again next run
+      - name: Commit updated state
+        if: always()
+        run: |
+          if git diff --quiet -- "$STATE_FILE" && [ -z "$(git status --porcelain -- "$STATE_FILE")" ]; then
+            echo "State unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$STATE_FILE"
+          git commit -m "state: last_code_id=$(cat "$STATE_FILE")"
+          for i in 1 2 3; do
+            git push && exit 0
+            git pull --rebase
+          done
+          exit 1
+
+      # Last-resort alert: runs if any step failed (e.g. setup, tests, crash,
+      # state push) and the script did not already report the problem itself
+      - name: Notify Telegram about workflow failure
+        if: failure()
+        run: |
+          if [ -f "$NOTIFIED_MARKER_FILE" ]; then
+            echo "Script already reported the error to Telegram"
+            exit 0
+          fi
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram secrets missing; cannot notify"
+            exit 1
+          fi
+          curl -sS --fail-with-body -m 20 \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=❌ Cosmos Hub wasm code upload tracker workflow FAILED - code uploads may not have been checked. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            > /dev/null
